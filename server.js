@@ -17,13 +17,17 @@ app.use(express.static(path.join(__dirname, "public")));
 
 function getAI() {
   if (!process.env.GEMINI_API_KEY) throw new Error("Add GEMINI_API_KEY in Render Environment.");
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: { apiVersion: "v1beta" }
+  });
 }
 
 app.get("/api/health", (_req, res) => res.json({
   ok: true,
   app: "Sapna AI Video Studio",
-  configured: Boolean(process.env.GEMINI_API_KEY)
+  configured: Boolean(process.env.GEMINI_API_KEY),
+  videoModel: "gemini-omni-1.2-flash"
 }));
 
 app.post("/api/generate", async (req, res) => {
@@ -33,67 +37,58 @@ app.post("/api/generate", async (req, res) => {
   if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: "Add GEMINI_API_KEY in Render Environment before generating." });
 
   try {
-    const model = String(req.body?.model || "veo-3.1-fast-generate-001");
-    const allowedModels = new Set(["veo-3.1-fast-generate-001", "veo-3.1-generate-001"]);
-    if (!allowedModels.has(model)) return res.status(400).json({ error: "Unsupported video model." });
     const aspectRatio = req.body?.aspectRatio === "16:9" ? "16:9" : "9:16";
-    const durationSeconds = [4, 6, 8].includes(Number(req.body?.durationSeconds)) ? Number(req.body.durationSeconds) : 8;
-    const operation = await getAI().models.generateVideos({
-      model,
-      source: { prompt },
-      config: { numberOfVideos: 1, aspectRatio, durationSeconds }
+    const duration = [4, 6, 8, 10, 12, 15].includes(Number(req.body?.durationSeconds))
+      ? Number(req.body.durationSeconds) : 8;
+    const interaction = await getAI().interactions.create({
+      model: "gemini-omni-1.2-flash",
+      input: prompt,
+      response_format: {
+        type: "video",
+        duration: `${duration}s`,
+        resolution: "720p",
+        aspect_ratio: aspectRatio
+      }
     });
+
+    const videoData = interaction.output_video?.data;
+    if (!videoData) {
+      const outputVideo = interaction.steps?.find(step => step.type === "model_output")
+        ?.content?.find(item => item.type === "video")?.data;
+      if (!outputVideo) throw new Error("The model response did not contain an MP4 video. Check that your API key has video-generation access and quota.");
+      await fs.mkdir(videoDir, { recursive: true });
+      const jobId = randomUUID();
+      const videoPath = path.join(videoDir, `${jobId}.mp4`);
+      await fs.writeFile(videoPath, Buffer.from(outputVideo, "base64"));
+      jobs.set(jobId, { status: "completed", createdAt: new Date().toISOString(), videoPath });
+      return res.status(200).json({ jobId, status: "completed", downloadUrl: `/api/jobs/${jobId}/download` });
+    }
+
+    await fs.mkdir(videoDir, { recursive: true });
     const jobId = randomUUID();
-    jobs.set(jobId, {
-      operation,
-      status: operation.done ? "processing" : "processing",
-      createdAt: new Date().toISOString(),
-      videoPath: null,
-      error: null
-    });
-    res.status(202).json({ jobId, status: "processing", message: "Video request accepted. Keep this page open while it renders." });
+    const videoPath = path.join(videoDir, `${jobId}.mp4`);
+    await fs.writeFile(videoPath, Buffer.from(videoData, "base64"));
+    jobs.set(jobId, { status: "completed", createdAt: new Date().toISOString(), videoPath });
+    res.status(200).json({ jobId, status: "completed", downloadUrl: `/api/jobs/${jobId}/download` });
   } catch (error) {
-    console.error("Video generation submit error:", error?.message || error);
-    res.status(502).json({ error: error?.message || "Video generation request failed." });
+    console.error("Gemini Omni video generation error:", error?.message || error);
+    const message = error?.message || "Video generation failed.";
+    res.status(502).json({ error: message });
   }
 });
 
-app.get("/api/jobs/:jobId", async (req, res) => {
+app.get("/api/jobs/:jobId", (req, res) => {
   const job = jobs.get(req.params.jobId);
   if (!job) return res.status(404).json({ error: "Job not found. It may have expired after a server restart." });
-  if (job.status === "processing") {
-    try {
-      job.operation = await getAI().operations.getVideosOperation({ operation: job.operation });
-      if (job.operation.done) {
-        const generated = job.operation.response?.generatedVideos?.[0];
-        const uri = generated?.video?.uri;
-        if (!uri) throw new Error("Google finished the request but did not return a video file.");
-        const url = new URL(uri);
-        url.searchParams.set("key", process.env.GEMINI_API_KEY);
-        const videoResponse = await fetch(url);
-        if (!videoResponse.ok) throw new Error("Could not download the generated MP4 from Google.");
-        await fs.mkdir(videoDir, { recursive: true });
-        const videoPath = path.join(videoDir, `${req.params.jobId}.mp4`);
-        await fs.writeFile(videoPath, Buffer.from(await videoResponse.arrayBuffer()));
-        job.videoPath = videoPath;
-        job.status = "completed";
-      }
-    } catch (error) {
-      job.status = "failed";
-      job.error = error?.message || "Video processing failed.";
-      console.error("Video job error:", job.error);
-    }
-  }
   res.json({
     jobId: req.params.jobId,
     status: job.status,
     createdAt: job.createdAt,
-    error: job.error,
     downloadUrl: job.status === "completed" ? `/api/jobs/${req.params.jobId}/download` : null
   });
 });
 
-app.get("/api/jobs/:jobId/download", async (req, res) => {
+app.get("/api/jobs/:jobId/download", (req, res) => {
   const job = jobs.get(req.params.jobId);
   if (!job?.videoPath || job.status !== "completed") return res.status(404).json({ error: "Video is not ready for download." });
   res.download(job.videoPath, `sapna-video-${req.params.jobId}.mp4`);
