@@ -38,37 +38,45 @@ app.post("/api/generate", async (req, res) => {
 
   try {
     const aspectRatio = req.body?.aspectRatio === "16:9" ? "16:9" : "9:16";
-    const duration = [4, 6, 8, 10, 12, 15].includes(Number(req.body?.durationSeconds))
+    const duration = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].includes(Number(req.body?.durationSeconds))
       ? Number(req.body.durationSeconds) : 8;
+
     const interaction = await getAI().interactions.create({
       model: "gemini-omni-1.2-flash",
       input: prompt,
+      generation_config: {
+        video_config: { task: "text_to_video" }
+      },
       response_format: {
         type: "video",
+        aspect_ratio: aspectRatio,
         duration: `${duration}s`,
         resolution: "720p",
-        aspect_ratio: aspectRatio
+        delivery: "inline"
       }
     });
 
-    const videoData = interaction.output_video?.data;
-    if (!videoData) {
-      const outputVideo = interaction.steps?.find(step => step.type === "model_output")
-        ?.content?.find(item => item.type === "video")?.data;
-      if (!outputVideo) throw new Error("The model response did not contain an MP4 video. Check that your API key has video-generation access and quota.");
-      await fs.mkdir(videoDir, { recursive: true });
-      const jobId = randomUUID();
-      const videoPath = path.join(videoDir, `${jobId}.mp4`);
-      await fs.writeFile(videoPath, Buffer.from(outputVideo, "base64"));
-      jobs.set(jobId, { status: "completed", createdAt: new Date().toISOString(), videoPath });
-      return res.status(200).json({ jobId, status: "completed", downloadUrl: `/api/jobs/${jobId}/download` });
+    const videoContent = interaction.steps
+      ?.filter(step => step.type === "model_output")
+      .flatMap(step => step.content || [])
+      .find(item => item.type === "video" && item.data);
+
+    if (!videoContent?.data) {
+      const detail = interaction.steps
+        ?.filter(step => step.type === "model_output")
+        .flatMap(step => step.content || [])
+        .map(item => item.text)
+        .filter(Boolean)
+        .join("\n");
+      throw new Error(detail || "Gemini returned no inline MP4 video. Check video-generation access and quota for this API key.");
     }
 
     await fs.mkdir(videoDir, { recursive: true });
     const jobId = randomUUID();
     const videoPath = path.join(videoDir, `${jobId}.mp4`);
-    await fs.writeFile(videoPath, Buffer.from(videoData, "base64"));
+    await fs.writeFile(videoPath, Buffer.from(videoContent.data, "base64"));
     jobs.set(jobId, { status: "completed", createdAt: new Date().toISOString(), videoPath });
+
     res.status(200).json({ jobId, status: "completed", downloadUrl: `/api/jobs/${jobId}/download` });
   } catch (error) {
     console.error("Gemini Omni video generation error:", error?.message || error);
